@@ -48,6 +48,19 @@ yⱼ = xⱼ − (j − 1)
   ```
 
   服务内置 `POST /api/sampling-orders/{order_no}/ht-estimate` 直接给出精确分数结果。
+  **底册允许同号盒**（同一盒号出现在多个架位），端点规则：
+
+  - 估计一律按**发单时的抽中位置**取该位置的**精确入样概率**；底册事后换报
+    不影响已发单据（仍用原单快照，盒号与位置都以原单为准）。
+  - 每条观测可只填 `box_no`，也可同时填 `box_no + position`，同一请求允许混报；
+    `position` 必须是原单抽中位置，且该位置原单盒号须与观测盒号一致。
+  - **每个抽中位置恰好对应一条观测**：按位置（而非盒号）判重；数量配不齐、
+    同号盒报超次数、盒号/位置与原单不符都会 422 并指出具体问题。
+  - 只填盒号的同号盒观测若存在多种合法配法：所有配法结果相同时，**照原格式
+    返回单值**（`matching="invariant"`）；结果有差异时返回**精确可达上下界**
+    （`matching="bounded"`，含总量与错录率的 min/max 精确分数），并在
+    `ambiguous_boxes` 中列出需要补位置的同号盒、候选位置与合法配法数。
+    上下界由重排不等式直接求得（无需枚举阶乘配法），且界均可由某个合法配法达到。
 
 ---
 
@@ -118,7 +131,8 @@ BASE_URL=http://localhost:8000 bash examples/demo.sh
 
 脚本依次演示：健康检查 → 12 盒底册上报 → `k=4` 发单（固定种子可复现）→
 打印每盒精确概率表 → 按单号重取 → `3 盒抽 2` 退回并点名 → 整架换报为 10 盒第 2 版 →
-旧单重取快照不变 → 新底册发新单 → HT 回推整架错录率。
+旧单重取快照不变 → 新底册发新单 → HT 回推整架错录率 →
+**同号盒专项**：只填盒号返回精确上下界、混报自动固定、补填位置返回单值、三类负例 422。
 
 ### 4.2 手工 curl（可逐条复制）
 
@@ -153,19 +167,42 @@ curl "$BASE/api/shelves/SHELF-01/roster"
 curl "$BASE/api/shelves"
 curl "$BASE/api/sampling-orders?shelf_id=SHELF-01"
 
-# (7) 录入抽中盒实测，回推整架错录率（需覆盖全部抽中盒）
+# (7) 录入抽中盒实测，回推整架错录率（需覆盖全部抽中位置；同号盒建议带 position）
 curl -X POST "$BASE/api/sampling-orders/SP-20261206-XXXXXXXX/ht-estimate" \
   -H 'Content-Type: application/json' \
   -d '{"observations":[
-        {"box_no":"DA-002","misrecorded":true},
-        {"box_no":"DA-004","error_records":3,"records_checked":10},
-        {"box_no":"DA-007","value":0},
-        {"box_no":"DA-009","value":0} ]}'
+        {"box_no":"DA-002","position":2,"misrecorded":true},
+        {"box_no":"DA-004","position":4,"error_records":3,"records_checked":10},
+        {"box_no":"DA-007","position":7,"value":0},
+        {"box_no":"DA-009","position":9,"value":0} ]}'
+
+# (8) 同号盒专项：底册 ["A","B","DUP","C","DUP","F"]，k=3、seed=1 抽中位置 [1,3,5]
+#     两个 DUP 同号但入样概率不同（位置3=1/2、位置5=1/4）
+# (8a) 只填盒号、配法不唯一 -> 精确可达上下界 + 待补位置清单
+curl -X POST "$BASE/api/sampling-orders/$DUP_ORDER_NO/ht-estimate" \
+  -H 'Content-Type: application/json' \
+  -d '{"observations":[
+        {"box_no":"A","value":1},
+        {"box_no":"DUP","value":1},
+        {"box_no":"DUP","value":0} ]}'
+# -> matching="bounded"，estimated_total_min="10/3"、estimated_total_max="16/3"，
+#    ambiguous_boxes=[{"box_no":"DUP","positions_to_fill":[3,5],"legal_matchings":"2", ...}]
+
+# (8b) 按提示补填 position（位置与盒号须与原单一致）-> 照原格式返回单值
+curl -X POST "$BASE/api/sampling-orders/$DUP_ORDER_NO/ht-estimate" \
+  -H 'Content-Type: application/json' \
+  -d '{"observations":[
+        {"box_no":"A","position":1,"value":1},
+        {"box_no":"DUP","position":3,"value":1},
+        {"box_no":"DUP","position":5,"value":0} ]}'
+# -> matching="unique"，estimated_total="10/3"，estimated_rate="5/9"
 ```
 
 请求字段兼容别名：盒号列表可用 `box_numbers / boxes / box_nos / box_list / roster`
 （元素可为字符串、整数，或 `{"box_no": "..."}` 对象）；盒数可用
 `k / sample_size / sample_count / num_boxes / box_count / count / size`。
+HT 观测中盒号可用 `box_no / boxNo / box_number / no`，可选位置可用
+`position / pos / location / slot / shelf_position`（1-based 发单抽中位置）。
 
 ---
 
@@ -225,8 +262,36 @@ HTTP 422
 错误码：`EMPTY_ROSTER`、`TOO_MANY_BOXES`、`INVALID_BOX_NO`、`INVALID_K`、
 `NO_VALID_COMBINATION`、`UNSAMPLABLE_BOXES`、`INVALID_SHELF_ID`、
 `ROSTER_NOT_FOUND`(404)、`ORDER_NOT_FOUND`(404)、`BOX_NOT_IN_SAMPLE`、
-`MISSING_AUDIT_OBSERVATIONS`、`DUPLICATE_OBSERVATION` 等；
+`MISSING_AUDIT_OBSERVATIONS`、`DUPLICATE_OBSERVATION`、
+`OBSERVATION_POSITION_NOT_SAMPLED`（填报位置不在原单抽中位置中）、
+`OBSERVATION_POSITION_BOX_MISMATCH`（位置与盒号和原单不符）、
+`OBSERVATION_BOX_OVERLOADED`（同号盒观测条数超过其抽中次数）等；
 请求体结构不合规仍由 FastAPI/Pydantic 返回标准 422 校验明细。
+
+**HT 同号盒响应约定**：
+
+- 配法唯一或所有合法配法同值（`matching` 为 `unique`/`invariant`）时，保持原响应
+  形状：`estimated_total`、`estimated_rate`（精确分数）+ 对应 float + `weighted` 明细；
+- 配法不同导致结果有差异（`matching="bounded"`）时，返回
+  `estimated_total_min/max`、`estimated_rate_min/max`（精确分数 + float）、
+  达到上下界的 `weighted_min/weighted` 明细，以及 `ambiguous_boxes`：
+
+  ```json
+  {
+    "matching": "bounded",
+    "estimated_total_min": "10/3",
+    "estimated_total_max": "16/3",
+    "estimated_rate_min": "5/9",
+    "estimated_rate_max": "8/9",
+    "ambiguous_boxes": [
+      {"box_no": "DUP", "candidate_positions": [3, 5],
+       "pinned_positions": [], "positions_to_fill": [3, 5],
+       "observations_to_match": 2, "legal_matchings": "2",
+       "invariant": false, "group_min": "2", "group_max": "4"}
+    ],
+    "resolution_hint": "……请按 ambiguous_boxes[].positions_to_fill 补填 position 后重试。"
+  }
+  ```
 
 **快照语义**：`sampling_orders` 表在发单时把全量盒号顺序、每盒精确概率、
 抽中位置/盒号、`k`、`seed`、组合总数与时间戳整体 JSON 固化；底册换报只追加
@@ -244,7 +309,7 @@ HTTP 422
 
 ```bash
 pip install -r requirements.txt pytest httpx pyyaml
-python3 -m pytest tests/           # 实测：128 passed
+python3 -m pytest tests/           # 实测：144 passed
 ```
 
 覆盖内容：
@@ -257,6 +322,10 @@ python3 -m pytest tests/           # 实测：128 passed
   期望 ±4.5σ 内；同种子结果可复现；
 - **规模**：`n=100,k=50` 精确总数 `C(51,50)=51`、概率和为 50、抽组 50 个且不相邻；
   101 盒被拒；
+- **同号盒 HT（本次修复）**：领域层对 2 同号（2 种配法）与 3 同号（6 种配法）
+  场景，用配法全枚举逐一核对单值/不变量/精确上下界；API 层覆盖带位置单值、
+  只填盒号上下界、混报自动固定、同值坍缩为单值、位置别名、盒号-位置不符、
+  非抽中位置、同位置重复、数量配不齐、同号盒超额、**换报后仍用原单快照** 等；
 - **HTTP 端到端**：底册上报/换报版本、发单、别名路由、按单号重取、退回响应字段、
   `k` 过大、数字/对象式盒号规范化、非法档架号、未知档架 404、
   **换报后旧单快照不变**、**跨 TestClient（模拟进程重启）从同一 SQLite 文件重取一致**、
@@ -265,27 +334,37 @@ python3 -m pytest tests/           # 实测：128 passed
 
 ### 6.2 真实 uvicorn + curl 端到端实测
 
-在本机以 `ARCHIVE_DB=/tmp/archive-demo/demo.db python3 -m uvicorn app.main:app`
-启动后执行 `examples/demo.sh`，全部 9 步成功。关键实测输出：
+在本机以 `ARCHIVE_DB=/tmp/demo-run/demo.db python3 -m uvicorn app.main:app`
+启动后执行 `examples/demo.sh`，全部 13 步成功（退出码 0）。关键实测输出：
 
 - `PUT` 12 盒底册 → 版本 1；`POST .../orders {"k":4,"seed":20261206}` →
-  单号 `SP-20261206-38CD40FA`，`T=126`，抽中位置 `[2,4,7,9]`
-  （`DA-2026-002/004/007/009`），位置差均 ≥2；
+  抽中位置 `[2,4,7,9]`（`DA-2026-002/004/007/009`），位置差均 ≥2；
 - 精确概率表与手算一致，例如 `p₁=56/126=4/9`、`p₂=35/126=5/18`、
   `p₃=41/126`、中部 `p=40/126=20/63`，**概率之和实测 = 4**；
 - 退回 `3 盒 k=2`：HTTP 422，体含
   `"unsamplable_boxes":["档案盒-乙"],"unsamplable_positions":[2]`；
 - 整架换报 10 盒 → 版本 2（`T=C(8,3)=56`，新单抽中 `[5,8,10]`）；
   随后重取旧单仍为 12 盒、版本 1、旧概率 `['4/9','5/18','41/126','20/63',...]` 与旧抽组；
-- HT 演示：观测 `{DA-002: 1}`、`{DA-004: 3/10}`、其余 0
-  → `estimated_total=909/200=4.545`，`estimated_rate=303/800=0.37875`
-  （手算 `1/(5/18)+(3/10)/(20/63)=18/5+189/200=909/200`，除以 n=12 得 `303/800`）；
-- 直接查询 SQLite：三张表与两行底册版本、三张单据快照 JSON 均正确落库；
-  `/docs`、`/openapi.json` 经 HTTP 返回 200。
+- 常规 HT 演示（步骤 9，回归未变）：观测 `{DA-002: 1}`、`{DA-004: 3/10}`、其余 0
+  → `estimated_total=909/200=4.545`，`estimated_rate=303/800=0.37875`；
+- **同号盒专项（本次修复，步骤 10–13）**，底册
+  `["A","B","DUP","C","DUP","F"]`、`k=3`、`seed=1` 抽中位置 `[1,3,5]`，
+  两个同号盒 DUP 的精确入样概率分别为位置 3 `1/2`、位置 5 `1/4`：
+  - 只填盒号（`A=1, DUP=1, DUP=0`）→ `matching="bounded"`，
+    `estimated_total_min="10/3"`、`estimated_total_max="16/3"`，
+    `estimated_rate_min="5/9"`、`estimated_rate_max="8/9"`，
+    `ambiguous_boxes[0]={"box_no":"DUP","positions_to_fill":[3,5],"legal_matchings":"2"}`；
+  - 混报（A 只填盒号、DUP 一条带位置 3、一条不带）→ 空位唯一自动固定，
+    `matching="unique"`、`estimated_total="10/3"`；
+  - 补填位置 `1/3/5` → `matching="unique"`、`estimated_total="10/3"`、
+    `estimated_rate="5/9"`，`weighted` 中位置 3 取 `1/2`、位置 5 取 `1/4`
+    （修复前会把两者都按 `1/4` 计算并误报 `DUPLICATE_OBSERVATION`）；
+  - 三个负例均 HTTP 422 且指出问题：位置-盒号不符
+    `OBSERVATION_POSITION_BOX_MISMATCH`、同位置重复
+    `DUPLICATE_OBSERVATION`（携带 `position=3`）、配不齐
+    `MISSING_AUDIT_OBSERVATIONS`（`expected_observations=3, received_observations=2`）。
 - 脚本定稿后又在**全新数据库**上以新端口冷启动 uvicorn 复跑
-  `bash examples/demo.sh http://127.0.0.1:8001`，退出码 0、9 步全过；
-  同一 `seed=20261206` 在空库上复现出完全相同的抽组 `[2,4,7,9]`，
-  HT 结果仍为 `estimated_rate=303/800`。
+  `bash examples/demo.sh http://127.0.0.1:8001`，退出码 0、13 步全过，输出与上述一致。
 
 ### 6.3 对照需求的自查
 
@@ -297,6 +376,10 @@ python3 -m pytest tests/           # 实测：128 passed
 | 有盒永远抽不到就退回并指出盒号 | `domain.draw_sample` → 422 `UNSAMPLABLE_BOXES` | 3 盒 k=2 等案例 + 活体 curl |
 | 底册整架换报 | `PUT /api/shelves/{id}/roster` + `roster_versions` | 版本 1→2 实测 |
 | 按单号重取仍返回当时盒号和概率 | `sampling_orders` JSON 快照 + `GET .../{order_no}` | 换报后重取 + 跨重启测试 |
+| 同号盒按发单抽中位置与精确概率估计 | `domain.plan_observation_matching` + `compute_ht_estimate`、`service.estimate_from_payload` | 穷举配法对照 + 活体 curl |
+| 混报盒号/盒号+位置；位置盒号须与原单相符、每位置恰一观测 | `schemas.AuditObservationIn.position`、`plan_observation_matching` | 16 个同号盒专项测试 + 3 类 422 活体实测 |
+| 同值单值返回、异值返回精确上下界与待补位置 | `compute_ht_estimate`（重排不等式，免枚举） | 2/6 种配法穷举 min/max 完全一致 |
+| 换报后 HT 仍用原单 | 快照内按位置取概率 | `test_ht_duplicate_boxes_snapshot_survives_roster_replacement` |
 | Docker Compose 启动 + 可试跑请求 | `Dockerfile`、`docker-compose.yml`、`examples/demo.sh`、本文 | 见下方“余项”说明 |
 
 ---
@@ -317,7 +400,10 @@ python3 -m pytest tests/           # 实测：128 passed
    复现/演练，生产发单建议不传 seed。固定 seed 的复现依赖 Python `random.sample`
    在同一大版本上的稳定性；单据本身已持久化抽中结果，重取不依赖随机过程。
 4. HT 端点约定 `value ∈ [0,1]` 的盒级测量量（错录指示或盒内错录率），并要求
-   覆盖全部抽中盒；若审计只覆盖盒内部分记录，可用 `error_records/records_checked`
-   表达盒内比率；若需要按“盒内记录数”做总量加权，可在后续版本扩展 `box_record_count`。
+   **每个抽中位置恰好一条观测**；若审计只覆盖盒内部分记录，可用
+   `error_records/records_checked` 表达盒内比率；同号盒未填位置且配法不唯一时，
+   端点只返回精确可达上下界而不替调用方猜测配对，需补 `position` 后才能得到点估计；
+   若需要按“盒内记录数”做总量加权，可在后续版本扩展 `box_record_count`。
 5. 盒号按字符串处理（数字盒号会规范化为十进制字符串）；未强制架内盒号唯一，
-   因为相邻约束只取决于摆放位置；若业务要求盒号全局唯一，可在底册校验中加唯一约束。
+   因为相邻约束只取决于摆放位置；HT 端点已完整支持同号盒（按位置区分与取概率），
+   若业务要求盒号全局唯一，仍可在底册校验中加唯一约束。

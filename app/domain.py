@@ -23,8 +23,9 @@ from __future__ import annotations
 
 import math
 import random
+from dataclasses import dataclass
 from fractions import Fraction
-from typing import Any, Iterable, Sequence
+from typing import Any, Sequence
 
 MAX_BOXES = 100
 MAX_BOX_NO_LEN = 64
@@ -320,44 +321,318 @@ def draw_sample(
 
 
 # ---------------------------------------------------------------------------
-# Horvitz-Thompson 回推整架错录率
+# Horvitz-Thompson 回推整架错录率（支持底册同号盒）
 # ---------------------------------------------------------------------------
 
-def ht_estimate_rate(
-    observations: Iterable[dict[str, Any]],
-    probability_by_box: dict[str, Fraction],
-    n: int,
-) -> dict[str, Any]:
-    """Horvitz-Thompson 估计整架总量/比率。
+@dataclass(frozen=True)
+class ObservationInput:
+    """一条审计观测的规范化结果：盒号 + 可选位置 + 实测值（Fraction）。"""
 
-    ``observations`` 为抽中盒的实测值 ``y_i``（如盒错录指示 0/1，或盒内错录率）。
-    估计量 ``\\hat Y = Σ_{i∈s} y_i / p_i``，整架比率 ``\\hat R = \\hat Y / n``。
-    调用方需保证每个抽中盒都有观测。
+    box_no: str
+    value: Fraction
+    position: int | None = None
+    index: int = 0  # 在请求中的序号（1-based），便于报错定位
+
+
+def plan_observation_matching(
+    observations: Sequence[ObservationInput],
+    *,
+    sampled_positions: Sequence[int],
+    sampled_boxes: Sequence[str],
+    order_no: str,
+) -> dict[str, Any]:
+    """校验观测并按“原单抽中位置”规划匹配，兼容底册中的同号盒。
+
+    规则：
+    * 盒号必须属于原单抽中集合；
+    * 带位置的观测：位置必须是原单抽中位置，且该位置原单盒号必须与观测盒号一致；
+    * 同一抽中位置最多一条观测（按位置判重，而非按盒号判重）；
+    * 每个抽中位置恰好对应一条观测：观测总数必须等于抽中数，
+      且每个盒号的观测条数不得超过原单中该盒号被抽中的次数；
+    * 只填盒号的观测可以在该盒号的多个抽中位置之间任意匹配，
+      形成“合法配法”集合，交由 :func:`compute_ht_estimate` 求解；
+      候选位置唯一时（普通盒号，或同号盒只剩一个空位）直接自动固定。
+
+    返回固定分配（位置 → 观测）与按盒号分组的待匹配（盒号 → 候选位置/观测）；
+    ``ambiguous_groups`` 中只保留存在两种及以上合法配法的同号盒分组。
     """
-    total = Fraction(0, 1)
-    weighted: list[dict[str, Any]] = []
+    sampled_positions = list(sampled_positions)
+    sampled_boxes = list(sampled_boxes)
+    box_at_position: dict[int, str] = dict(zip(sampled_positions, sampled_boxes))
+    positions_by_box: dict[str, list[int]] = {}
+    for pos, box_no in box_at_position.items():
+        positions_by_box.setdefault(box_no, []).append(pos)
+    for positions in positions_by_box.values():
+        positions.sort()
+    sampled_box_set = set(sampled_boxes)
+
+    fixed: dict[int, ObservationInput] = {}
+    pinned_by_box: dict[str, list[ObservationInput]] = {}
+    unpinned_by_box: dict[str, list[ObservationInput]] = {}
+
     for obs in observations:
-        box_no = obs["box_no"]
-        value: Fraction = obs["value"]
-        p = probability_by_box[box_no]
-        contribution = value / p
-        total += contribution
-        weighted.append(
+        box_no = obs.box_no
+        if box_no not in sampled_box_set:
+            raise SamplingError(
+                "BOX_NOT_IN_SAMPLE",
+                f"盒《{box_no}》不在抽查单 {order_no} 的抽中集合中，"
+                f"HT 估计只需对抽中盒录入实测结果",
+                order_no=order_no,
+                sampled_boxes=sampled_boxes,
+                sampled_positions=sampled_positions,
+                box_no=box_no,
+            )
+        if obs.position is not None:
+            position = obs.position
+            if position not in box_at_position:
+                raise SamplingError(
+                    "OBSERVATION_POSITION_NOT_SAMPLED",
+                    f"盒《{box_no}》填报的位置 {position} 不在抽查单 {order_no} "
+                    f"的抽中位置 {sampled_positions} 中",
+                    order_no=order_no,
+                    box_no=box_no,
+                    position=position,
+                    sampled_positions=sampled_positions,
+                )
+            if box_at_position[position] != box_no:
+                raise SamplingError(
+                    "OBSERVATION_POSITION_BOX_MISMATCH",
+                    f"位置 {position} 在抽查单 {order_no} 上的盒号是"
+                    f"《{box_at_position[position]}》，与观测填报的盒号《{box_no}》不符；"
+                    f"位置与盒号须与原单一致",
+                    order_no=order_no,
+                    position=position,
+                    expected_box_no=box_at_position[position],
+                    received_box_no=box_no,
+                )
+            if position in fixed:
+                prior = fixed[position]
+                raise SamplingError(
+                    "DUPLICATE_OBSERVATION",
+                    f"抽中位置 {position}（盒《{box_no}》）的实测结果重复提交"
+                    + (f"（第 {prior.index} 条与第 {obs.index} 条观测）" if prior else ""),
+                    box_no=box_no,
+                    position=position,
+                )
+            fixed[position] = obs
+            pinned_by_box.setdefault(box_no, []).append(obs)
+        else:
+            unpinned_by_box.setdefault(box_no, []).append(obs)
+
+    # 每个盒号的观测条数不能超过原单中该盒号的抽中次数
+    overloaded: list[dict[str, Any]] = []
+    for box_no, group in positions_by_box.items():
+        given = len(pinned_by_box.get(box_no, [])) + len(unpinned_by_box.get(box_no, []))
+        if given > len(group):
+            overloaded.append(
+                {
+                    "box_no": box_no,
+                    "observations": given,
+                    "sampled_positions": list(group),
+                    "max_allowed": len(group),
+                }
+            )
+    if overloaded:
+        raise SamplingError(
+            "OBSERVATION_BOX_OVERLOADED",
+            "同号盒的观测条数超过其在原单中的抽中次数："
+            + "；".join(
+                f"《{d['box_no']}》填报 {d['observations']} 条，"
+                f"原单仅在位置 {d['sampled_positions']} 抽中 {d['max_allowed']} 次"
+                for d in overloaded
+            ),
+            order_no=order_no,
+            overloaded=overloaded,
+        )
+
+    # 总数必须配平：每个抽中位置恰好一条观测
+    if len(observations) != len(sampled_positions):
+        counts = [
             {
                 "box_no": box_no,
-                "value": _fraction_text(value) if value.denominator != 1 else str(value.numerator),
-                "inclusion_probability": _fraction_text(p),
-                "weighted_contribution": _fraction_text(contribution),
-                "weighted_contribution_float": float(contribution),
+                "sampled_positions": list(group),
+                "observations": len(pinned_by_box.get(box_no, []))
+                + len(unpinned_by_box.get(box_no, [])),
+            }
+            for box_no, group in positions_by_box.items()
+        ]
+        raise SamplingError(
+            "MISSING_AUDIT_OBSERVATIONS",
+            f"Horvitz-Thompson 估计需要每个抽中位置恰好一条观测："
+            f"原单抽中 {len(sampled_positions)} 个位置，本次仅收到 "
+            f"{len(observations)} 条观测，请补齐或核对同号盒的位置填报",
+            order_no=order_no,
+            expected_observations=len(sampled_positions),
+            received_observations=len(observations),
+            sampled_positions=sampled_positions,
+            sampled_boxes=sampled_boxes,
+            observation_counts=counts,
+        )
+
+    # 只填盒号但候选位置唯一（普通盒号，或同号盒的空位已被带位置观测占得只剩一个）
+    # 的观测直接固定到该位置；只有真正存在多种合法配法的同号盒才进入 ambiguous_groups。
+    ambiguous_groups: list[dict[str, Any]] = []
+    for box_no, group in positions_by_box.items():
+        unpinned = list(unpinned_by_box.get(box_no, []))
+        if not unpinned:
+            continue
+        free_positions = [pos for pos in group if pos not in fixed]
+        if len(free_positions) == 1:
+            # 配平校验已保证此时 unpinned 恰为 1 条
+            fixed[free_positions[0]] = unpinned[0]
+            continue
+        ambiguous_groups.append(
+            {
+                "box_no": box_no,
+                "candidate_positions": list(group),
+                "free_positions": free_positions,
+                "pinned_positions": [pos for pos in group if pos in fixed],
+                "observations": unpinned,
             }
         )
-    rate = total / n
+    ambiguous_groups.sort(key=lambda g: g["box_no"])
+    return {
+        "fixed": fixed,
+        "ambiguous_groups": ambiguous_groups,
+        "positions_by_box": positions_by_box,
+    }
+
+
+def _weighted_row(position: int, box_no: str, value: Fraction, p: Fraction) -> dict[str, Any]:
+    contribution = value / p
+    return {
+        "position": position,
+        "box_no": box_no,
+        "value": _fraction_text(value),
+        "inclusion_probability": _fraction_text(p),
+        "weighted_contribution": _fraction_text(contribution),
+        "weighted_contribution_float": float(contribution),
+    }
+
+
+def compute_ht_estimate(
+    plan: dict[str, Any],
+    *,
+    probability_by_position: dict[int, Fraction],
+    n: int,
+) -> dict[str, Any]:
+    """按匹配计划计算 HT 估计；同号盒未填位置时给出精确可达上下界。
+
+    对每个同号盒分组，未填位置的观测可在该盒号空闲抽中位置之间任意一一配对。
+    由重排不等式（HT 权重 1/p 随 p 递减）：实测值升序配概率升序取得和的下界、
+    实测值降序配概率升序取得上界；因此无需枚举阶乘量级的配法即可得到精确上下界，
+    且两个界都分别可由某个合法配法达到。
+    """
+    fixed: dict[int, ObservationInput] = plan["fixed"]
+    groups: list[dict[str, Any]] = plan["ambiguous_groups"]
+
+    total_min = Fraction(0, 1)
+    total_max = Fraction(0, 1)
+    weighted_fixed: list[dict[str, Any]] = []
+    for position, obs in sorted(fixed.items()):
+        p = probability_by_position[position]
+        total_min += obs.value / p
+        total_max += obs.value / p
+        weighted_fixed.append(_weighted_row(position, obs.box_no, obs.value, p))
+
+    ambiguities: list[dict[str, Any]] = []
+    weighted_min = list(weighted_fixed)
+    weighted_max = list(weighted_fixed)
+    canonical_extra: list[dict[str, Any]] = []
+    is_unique = not groups
+
+    for group in groups:
+        box_no = group["box_no"]
+        free_positions: list[int] = list(group["free_positions"])
+        observations: list[ObservationInput] = list(group["observations"])
+        # 配平校验已在 plan 阶段保证二者等长
+        m = len(free_positions)
+        probs = [(pos, probability_by_position[pos]) for pos in free_positions]
+        values = [obs.value for obs in observations]
+
+        # 重排不等式：权重 1/p 随 p 递减。
+        # 最小值 = 小值配小概率（大权重）；最大值 = 大值配小概率（大权重）。
+        probs_asc = sorted(probs, key=lambda item: item[1])
+        values_asc = sorted(values)
+        values_desc = list(reversed(values_asc))
+        min_pairs = list(zip(values_asc, probs_asc))
+        max_pairs = list(zip(values_desc, probs_asc))
+
+        group_min = sum((value / p for value, (_, p) in min_pairs), Fraction(0, 1))
+        group_max = sum((value / p for value, (_, p) in max_pairs), Fraction(0, 1))
+        total_min += group_min
+        total_max += group_max
+
+        for value, (position, p) in min_pairs:
+            weighted_min.append(_weighted_row(position, box_no, value, p))
+        for value, (position, p) in max_pairs:
+            weighted_max.append(_weighted_row(position, box_no, value, p))
+
+        # 规范配法：观测按请求顺序、空闲位置按升序一一配对（单值场景直接采用）
+        for obs, position in zip(observations, free_positions):
+            p = probability_by_position[position]
+            canonical_extra.append(_weighted_row(position, box_no, obs.value, p))
+
+        matchings = math.factorial(m)
+        same_values = len(set(values)) <= 1 or group_min == group_max
+        ambiguities.append(
+            {
+                "box_no": box_no,
+                "candidate_positions": list(group["candidate_positions"]),
+                "pinned_positions": list(group["pinned_positions"]),
+                "positions_to_fill": list(free_positions),
+                "observations_to_match": m,
+                "legal_matchings": str(matchings),
+                "invariant": bool(same_values),
+                "group_min": _fraction_text(group_min),
+                "group_max": _fraction_text(group_max),
+            }
+        )
+
+    weighted_min.sort(key=lambda row: row["position"])
+    weighted_max.sort(key=lambda row: row["position"])
+
+    if total_min == total_max:
+        # 所有合法配法得到同一估计值：按原格式返回单值
+        if is_unique:
+            matching = "unique"
+            weighted = weighted_fixed
+        else:
+            matching = "invariant"
+            weighted = sorted(weighted_fixed + canonical_extra, key=lambda row: row["position"])
+        rate = total_min / n
+        return {
+            "estimator": "Horvitz-Thompson",
+            "matching": matching,
+            "estimated_total": _fraction_text(total_min),
+            "estimated_total_float": float(total_min),
+            "shelf_size_n": n,
+            "estimated_rate": _fraction_text(rate),
+            "estimated_rate_float": float(rate),
+            "weighted": weighted,
+            "ambiguous_boxes": ambiguities,
+        }
+
+    # 配法不同结果不同：返回精确可达上下界，并指出需要补位置的同号盒
+    rate_min = total_min / n
+    rate_max = total_max / n
     return {
         "estimator": "Horvitz-Thompson",
-        "estimated_total": _fraction_text(total),
-        "estimated_total_float": float(total),
+        "matching": "bounded",
+        "estimated_total_min": _fraction_text(total_min),
+        "estimated_total_min_float": float(total_min),
+        "estimated_total_max": _fraction_text(total_max),
+        "estimated_total_max_float": float(total_max),
         "shelf_size_n": n,
-        "estimated_rate": _fraction_text(rate),
-        "estimated_rate_float": float(rate),
-        "weighted": weighted,
+        "estimated_rate_min": _fraction_text(rate_min),
+        "estimated_rate_min_float": float(rate_min),
+        "estimated_rate_max": _fraction_text(rate_max),
+        "estimated_rate_max_float": float(rate_max),
+        "weighted_min": weighted_min,
+        "weighted_max": weighted_max,
+        "ambiguous_boxes": ambiguities,
+        "resolution_hint": (
+            "存在同号盒只填了盒号、未填抽中位置；不同合法配法得到不同估计值。"
+            "请按 ambiguous_boxes[].positions_to_fill 为相应观测补填 position 后重试。"
+        ),
     }

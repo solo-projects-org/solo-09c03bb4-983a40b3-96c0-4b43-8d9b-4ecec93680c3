@@ -93,6 +93,9 @@ class AuditObservationIn(BaseModel):
     * ``value``：盒级测量量（0/1 错录指示，或 0..1 的盒内错录率）；
     * ``misrecorded``：布尔，True 表示该盒存在错录；
     * ``error_records`` + ``records_checked``：盒内抽查记录数，自动算比率。
+
+    ``position`` 可选；底册存在同号盒（同一盒号在多个架位）时应填报发单时的
+    抽中位置加以区分。同一请求允许混报只填盒号与同时填盒号+位置的观测。
     """
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
@@ -100,6 +103,11 @@ class AuditObservationIn(BaseModel):
     box_no: Any = Field(
         ...,
         validation_alias=AliasChoices("box_no", "boxNo", "box_number", "no"),
+    )
+    position: Optional[int] = Field(
+        default=None,
+        ge=1,
+        validation_alias=AliasChoices("position", "pos", "location", "slot", "shelf_position"),
     )
     value: Optional[float] = None
     misrecorded: Optional[bool] = None

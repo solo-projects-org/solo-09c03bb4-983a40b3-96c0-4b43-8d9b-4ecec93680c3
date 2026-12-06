@@ -245,7 +245,19 @@ def _row_to_order(row: sqlite3.Row) -> dict[str, Any]:
         # 便于不同调用方按位置/盒号直接取用
         "inclusion_probabilities": [p["probability"] for p in probabilities],
         "inclusion_probability_fractions": [p["inclusion_probability"] for p in probabilities],
-        "probability_by_box": {p["box_no"]: p["inclusion_probability"] for p in probabilities},
+        # 便于按盒号取用；底册含同号盒时映射到该盒号各抽中/在位位置的概率列表，
+        # 避免同号盒互相覆盖（HT 估计本身一律按 sampled 位置取概率，不依赖此字段）
+        "probability_by_box": {
+            box_no: [
+                p["inclusion_probability"]
+                for p in probabilities
+                if p["box_no"] == box_no
+            ]
+            for box_no in {p["box_no"] for p in probabilities}
+        },
+        "probability_by_position": {
+            p["position"]: p["inclusion_probability"] for p in probabilities
+        },
         "sampled_positions": sampled_positions,
         "sampled_boxes": sampled_boxes,
         "selected_box_numbers": sampled_boxes,

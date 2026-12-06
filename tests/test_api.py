@@ -343,3 +343,215 @@ def test_ledger_and_sampling_route_aliases(client):
     no = r.json()["order_no"]
     g2 = client.get(f"/api/sampling/{no}")
     assert g2.status_code == 200 and g2.json()["order_no"] == no
+
+
+# ---------------------------------------------------------------------------
+# 底册同号盒：HT 估计按发单抽中位置取精确概率，支持位置补填与可达上下界
+# ---------------------------------------------------------------------------
+
+DUP_BOXES = ["A", "B", "DUP", "C", "DUP", "F"]  # n=6,k=3，DUP 在位置 3、5
+
+
+def _issue_dup_order(client):
+    # 种子 1 在该底册上抽中 [1,3,5]（两个同号盒 DUP 同时入样）
+    order = client.post(
+        "/api/sampling-orders",
+        json={"box_numbers": DUP_BOXES, "k": 3, "seed": 1},
+    ).json()
+    assert order["sampled_positions"] == [1, 3, 5]
+    assert order["sampled_boxes"] == ["A", "DUP", "DUP"]
+    return order
+
+
+def test_ht_duplicate_boxes_with_positions_uses_position_probabilities(client):
+    order = _issue_dup_order(client)
+    r = client.post(
+        f"/api/sampling-orders/{order['order_no']}/ht-estimate",
+        json={"observations": [
+            {"box_no": "A", "position": 1, "value": 1},
+            {"box_no": "DUP", "position": 3, "value": 1},
+            {"box_no": "DUP", "position": 5, "value": 0},
+        ]},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["matching"] == "unique"
+    # 旧实现会把两个 DUP 都按位置 5 的 p=1/4 计算并误报重复；
+    # 修复后位置 3 取自己的 p=1/2：4/3 + 2 + 0 = 10/3，rate = 5/9
+    assert body["estimated_total"] == "10/3"
+    assert body["estimated_rate"] == "5/9"
+    by_pos = {row["position"]: row for row in body["weighted"]}
+    assert by_pos[3]["inclusion_probability"] == "1/2"
+    assert by_pos[5]["inclusion_probability"] == "1/4"
+    assert body["ambiguous_boxes"] == []
+
+
+def test_ht_duplicate_boxes_without_positions_returns_exact_bounds(client):
+    order = _issue_dup_order(client)
+    r = client.post(
+        f"/api/sampling-orders/{order['order_no']}/ht-estimate",
+        json={"observations": [
+            {"box_no": "A", "value": 1},
+            {"box_no": "DUP", "value": 1},
+            {"box_no": "DUP", "value": 0},
+        ]},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["matching"] == "bounded"
+    # 两种合法配法：1/(1/2)+0/(1/4)=2 -> 总量 10/3；互换 -> 4 -> 总量 16/3
+    assert body["estimated_total_min"] == "10/3"
+    assert body["estimated_total_max"] == "16/3"
+    assert body["estimated_rate_min"] == "5/9"
+    assert body["estimated_rate_max"] == "8/9"
+    amb = body["ambiguous_boxes"]
+    assert len(amb) == 1
+    assert amb[0]["box_no"] == "DUP"
+    assert amb[0]["positions_to_fill"] == [3, 5]
+    assert amb[0]["candidate_positions"] == [3, 5]
+    assert amb[0]["legal_matchings"] == "2"
+    assert "resolution_hint" in body
+
+
+def test_ht_mixed_box_only_and_position_observations(client):
+    order = _issue_dup_order(client)
+    # A 只填盒号（位置唯一自动固定）；DUP 一条带位置、一条不带（空位唯一自动固定）
+    r = client.post(
+        f"/api/sampling-orders/{order['order_no']}/ht-estimate",
+        json={"observations": [
+            {"box_no": "A", "value": 1},
+            {"box_no": "DUP", "position": 3, "value": 1},
+            {"box_no": "DUP", "value": 0},
+        ]},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["matching"] == "unique"
+    assert body["estimated_total"] == "10/3"
+    assert body["ambiguous_boxes"] == []
+
+
+def test_ht_same_number_equal_values_collapse_to_single_value(client):
+    order = _issue_dup_order(client)
+    r = client.post(
+        f"/api/sampling-orders/{order['order_no']}/ht-estimate",
+        json={"observations": [
+            {"box_no": "A", "value": 1},
+            {"box_no": "DUP", "misrecorded": True},
+            {"box_no": "DUP", "value": 1},
+        ]},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    # 两种配法结果相同：照原格式返回单值
+    assert body["matching"] == "invariant"
+    assert "estimated_total" in body and "estimated_total_min" not in body
+    # 4/3 + 1/(1/2) + 1/(1/4) = 4/3 + 2 + 4 = 22/3
+    assert body["estimated_total"] == "22/3"
+
+
+def test_ht_position_alias_and_misrecorded_forms_accepted(client):
+    order = _issue_dup_order(client)
+    r = client.post(
+        f"/api/sampling-orders/{order['order_no']}/ht-estimate",
+        json={"observations": [
+            {"no": "A", "pos": 1, "value": 1},
+            {"box_no": "DUP", "shelf_position": 3, "error_records": 1, "records_checked": 2},
+            {"box_no": "DUP", "position": 5, "misrecorded": False},
+        ]},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    # 4/3 + (1/2)/(1/2)=1 + 0 = 7/3
+    assert body["matching"] == "unique"
+    assert body["estimated_total"] == "7/3"
+
+
+def test_ht_rejects_position_box_mismatch_and_unknown_positions(client):
+    order = _issue_dup_order(client)
+    url = f"/api/sampling-orders/{order['order_no']}/ht-estimate"
+
+    # 盒号与位置不符：位置 1 原单是 A
+    r = client.post(url, json={"observations": [
+        {"box_no": "DUP", "position": 1, "value": 1},
+        {"box_no": "DUP", "position": 3, "value": 1},
+        {"box_no": "DUP", "position": 5, "value": 0},
+    ]})
+    assert r.status_code == 422
+    assert r.json()["code"] == "OBSERVATION_POSITION_BOX_MISMATCH"
+
+    # 位置 2 不在抽中位置 [1,3,5] 中
+    r = client.post(url, json={"observations": [
+        {"box_no": "A", "position": 2, "value": 1},
+        {"box_no": "DUP", "position": 3, "value": 1},
+        {"box_no": "DUP", "position": 5, "value": 0},
+    ]})
+    assert r.status_code == 422
+    assert r.json()["code"] == "OBSERVATION_POSITION_NOT_SAMPLED"
+
+
+def test_ht_duplicate_position_rejected_and_missing_observations_named(client):
+    order = _issue_dup_order(client)
+    url = f"/api/sampling-orders/{order['order_no']}/ht-estimate"
+
+    r = client.post(url, json={"observations": [
+        {"box_no": "A", "position": 1, "value": 1},
+        {"box_no": "DUP", "position": 3, "value": 1},
+        {"box_no": "DUP", "position": 3, "value": 0},
+    ]})
+    assert r.status_code == 422
+    assert r.json()["code"] == "DUPLICATE_OBSERVATION"
+    assert r.json()["position"] == 3
+
+    r = client.post(url, json={"observations": [
+        {"box_no": "A", "position": 1, "value": 1},
+        {"box_no": "DUP", "position": 3, "value": 1},
+    ]})
+    assert r.status_code == 422
+    body = r.json()
+    assert body["code"] == "MISSING_AUDIT_OBSERVATIONS"
+    assert body["expected_observations"] == 3 and body["received_observations"] == 2
+    assert body["sampled_positions"] == [1, 3, 5]
+
+    # 同号盒填报条数超过抽中次数
+    r = client.post(url, json={"observations": [
+        {"box_no": "A", "value": 1},
+        {"box_no": "DUP", "value": 1},
+        {"box_no": "DUP", "value": 0},
+        {"box_no": "DUP", "value": 0},
+    ]})
+    assert r.status_code == 422
+    assert r.json()["code"] == "OBSERVATION_BOX_OVERLOADED"
+
+
+def test_ht_duplicate_boxes_snapshot_survives_roster_replacement(client):
+    # 先登记底册并发单（含同号盒）
+    r = client.put("/api/shelves/SHELF-DUP/roster", json={"box_numbers": DUP_BOXES})
+    assert r.status_code == 200
+    order = client.post(
+        "/api/shelves/SHELF-DUP/orders", json={"k": 3, "seed": 1}
+    ).json()
+    assert order["sampled_positions"] == [1, 3, 5]
+    no = order["order_no"]
+
+    # 整架换报：同号盒消失、盒号全换
+    client.put("/api/shelves/SHELF-DUP/roster",
+               json={"box_numbers": ["N1", "N2", "N3", "N4", "N5", "N6"]})
+
+    # HT 仍按原单快照的位置与精确概率计算
+    r = client.post(f"/api/sampling-orders/{no}/ht-estimate", json={"observations": [
+        {"box_no": "A", "position": 1, "value": 1},
+        {"box_no": "DUP", "position": 3, "value": 1},
+        {"box_no": "DUP", "position": 5, "value": 0},
+    ]})
+    assert r.status_code == 200, r.text
+    assert r.json()["estimated_total"] == "10/3"
+
+    # 换报后的新盒号不在原单抽中集合
+    r = client.post(f"/api/sampling-orders/{no}/ht-estimate", json={"observations": [
+        {"box_no": "N1", "value": 1},
+        {"box_no": "DUP", "position": 3, "value": 1},
+        {"box_no": "DUP", "position": 5, "value": 0},
+    ]})
+    assert r.status_code == 422
+    assert r.json()["code"] == "BOX_NOT_IN_SAMPLE"

@@ -317,8 +317,10 @@ def ht_estimate(
         "shelf_id": order.get("shelf_id"),
         **estimate,
         "usage": (
-            "observations 中每个抽中盒的 value 取 0/1（该盒是否有错录）时，"
-            "estimated_rate 即整架错录盒占比；value 取盒内错录率时，"
+            "observations 中每个抽中位置对应一条观测：value 取 0/1（该盒是否有错录）"
+            "时，estimated_rate 即整架错录盒占比；value 取盒内错录率时，"
             "estimated_rate 为按入样概率加权的整架错录率估计。"
+            "底册含同号盒时可在观测中填 position（发单抽中位置）区分；"
+            "只填盒号且配法不唯一时，服务返回精确可达上下界与待补位置清单。"
         ),
     }
